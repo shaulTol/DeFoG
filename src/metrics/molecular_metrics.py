@@ -15,9 +15,93 @@ import torch.nn as nn
 import numpy as np
 import pandas as pd
 
-# import fcd
+try:
+    import fcd  # Frechet ChemNet Distance; pip install fcd
+except ImportError:
+    fcd = None
 
 from metrics.abstract_metrics import compute_ratios
+
+from collections import Counter
+from analysis.rdkit_functions import build_molecule_with_partial_charges, mol2smiles
+
+
+def _ring_profile(smiles_iter):
+    """Ring-count, fused-ring fraction and ring-size histogram over a SMILES list.
+    Scale-sensitive: this is where a multiscale PE should separate from RRWP if it
+    helps, since rings/fused systems are exactly the medium-range structure."""
+    n = total_rings = fused = 0
+    size_hist, counts_hist = Counter(), Counter()
+    for s in smiles_iter:
+        if not s:
+            continue
+        m = Chem.MolFromSmiles(s)
+        if m is None:
+            continue
+        n += 1
+        ri = m.GetRingInfo()
+        counts_hist[ri.NumRings()] += 1
+        total_rings += ri.NumRings()
+        atom_ring_membership = Counter()
+        for ring in ri.AtomRings():
+            size_hist[len(ring)] += 1
+            for a in ring:
+                atom_ring_membership[a] += 1
+        if any(c >= 2 for c in atom_ring_membership.values()):
+            fused += 1
+    return {
+        "n": n,
+        "mean_rings": total_rings / n if n else 0.0,
+        "fused_frac": fused / n if n else 0.0,
+        "size_hist": size_hist,
+        "counts_hist": counts_hist,
+    }
+
+
+def _tv_hist(a, b):
+    """Total-variation distance between two (unnormalized) Counter histograms."""
+    keys = set(a) | set(b)
+    sa = sum(a.values()) or 1
+    sb = sum(b.values()) or 1
+    return 0.5 * sum(abs(a.get(k, 0) / sa - b.get(k, 0) / sb) for k in keys)
+
+
+def compute_scale_sensitive_metrics(generated_smiles, ref_smiles, max_ref=5000):
+    """Ring-count distribution + fused-ring accuracy of generated vs reference."""
+    gen = _ring_profile(generated_smiles)
+    ref = _ring_profile(list(ref_smiles)[:max_ref])
+    return {
+        "scale/gen_mean_rings": gen["mean_rings"],
+        "scale/ref_mean_rings": ref["mean_rings"],
+        "scale/mean_rings_abs_diff": abs(gen["mean_rings"] - ref["mean_rings"]),
+        "scale/gen_fused_frac": gen["fused_frac"],
+        "scale/ref_fused_frac": ref["fused_frac"],
+        "scale/fused_frac_abs_diff": abs(gen["fused_frac"] - ref["fused_frac"]),
+        "scale/ring_size_tv": _tv_hist(gen["size_hist"], ref["size_hist"]),
+        "scale/ring_count_tv": _tv_hist(gen["counts_hist"], ref["counts_hist"]),
+    }
+
+
+def compute_per_atom_type_validity(molecules, atom_decoder):
+    """For each atom type, fraction of generated molecules *containing* that type
+    that build into a valid (RDKit-parseable) molecule, plus the raw count present.
+    Rare types (B/Sn/Si in BBAB) appear in too few sampled molecules to read
+    aggregate validity safely; this keeps a rare-type failure from being misread
+    as a pe_type effect."""
+    present, valid = Counter(), Counter()
+    for atom_types, edge_types in molecules:
+        mol = build_molecule_with_partial_charges(atom_types, edge_types, atom_decoder)
+        is_valid = mol is not None and mol2smiles(mol) is not None
+        for t in set(int(t) for t in atom_types.tolist()):
+            present[t] += 1
+            if is_valid:
+                valid[t] += 1
+    out = {}
+    for i, sym in enumerate(atom_decoder):
+        if present[i] > 0:
+            out[f"valid_by_atom/{sym}"] = valid[i] / present[i]
+            out[f"count_by_atom/{sym}"] = present[i]
+    return out
 
 
 class TrainMolecularMetrics(nn.Module):
@@ -146,8 +230,8 @@ class SamplingMolecularMetrics(nn.Module):
             df.to_csv("final_smiles.csv", index=False)
             print("All SMILES saved to CSV")
 
-        # self.dataset_info.compute_fcd = True
-        self.dataset_info.compute_fcd = False
+        # Honor the dataset config's compute_fcd flag (previously hard-forced to
+        # False here, which silently disabled FCD for every dataset).
         if self.dataset_info.compute_fcd:
             to_log["fcd"] = compute_fcd(
                 val_smiles=self.test_smiles if test else self.val_smiles,
@@ -202,6 +286,21 @@ class SamplingMolecularMetrics(nn.Module):
             to_log[f"molecular_metrics/valency_{valency}_dist"] = (
                 generated_probability - target_probability
             ).item()
+
+        # Scale-sensitive + per-atom-type metrics (BBAB pe_type comparison). Gated
+        # so other datasets' logs are untouched; wrapped so it can never break a run.
+        if getattr(self.dataset_info, "name", "") == "bbab":
+            try:
+                ref_smiles = self.test_smiles if test else self.val_smiles
+                to_log.update(compute_scale_sensitive_metrics(all_smiles, ref_smiles))
+                to_log.update(
+                    compute_per_atom_type_validity(
+                        molecules, self.dataset_info.atom_decoder
+                    )
+                )
+                print("scale-sensitive + per-atom-type metrics computed.")
+            except Exception as e:
+                print("scale-sensitive metrics skipped (non-fatal):", e)
 
         n_mae = self.n_dist_mae.compute()
         node_mae = self.node_dist_mae.compute()
@@ -261,6 +360,10 @@ class SamplingMolecularMetrics(nn.Module):
 
 def compute_fcd(val_smiles, generated_smiles):
     """smiles have must be a list of str"""
+
+    if fcd is None:
+        print("FCD package not installed (pip install fcd); returning -1.")
+        return -1
 
     print("Starting FCD computation")
     start = time.time()
