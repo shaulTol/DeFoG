@@ -17,15 +17,49 @@ class DummyExtraFeatures:
 
 
 class ExtraFeatures:
-    def __init__(self, extra_features_type, rrwp_steps, dataset_info):
+    def __init__(
+        self,
+        extra_features_type,
+        rrwp_steps,
+        dataset_info,
+        pe_type="rrwp",
+        scattering_J=4,
+        scattering_lazy=True,
+        scattering_second_order=False,
+    ):
         self.max_n_nodes = dataset_info.max_n_nodes
         self.ncycles = NodeCycleFeatures()
         self.features_type = extra_features_type
         self.rrwp_steps = rrwp_steps
         self.RRWP = RRWPFeatures()
         self.RWP = RRWPFeatures(normalize=False)
+        self.pe_type = pe_type
+        self.Scattering = ScatteringFeatures(
+            J=scattering_J,
+            lazy=scattering_lazy,
+            second_order=scattering_second_order,
+        )
         if extra_features_type in ["eigenvalues", "all"]:
             self.eigenfeatures = EigenFeatures(mode=extra_features_type)
+
+    def _compute_pe(self, E, node_mask):
+        """Build the pairwise positional encoding selected by ``self.pe_type``.
+
+        Single routing point used by BOTH the example-batch dim inference and the
+        per-step forward/sampling calls, so the projection at ``mlp_in_E`` is always
+        sized for exactly what the forward path concatenates. ``E`` is the masked
+        binary adjacency (bs, n, n); returns a (bs, n, n, C) edge tensor in RRWP's
+        layout. For ``both`` the concat order is fixed RRWP-then-scattering here, the
+        one place it is defined, so every consumer agrees.
+        """
+        parts = []
+        if self.pe_type in ("rrwp", "both"):
+            parts.append(self.RRWP(E, k=self.rrwp_steps))
+        if self.pe_type in ("scattering", "both"):
+            parts.append(self.Scattering(E, node_mask))
+        if not parts:
+            raise ValueError(f"Unknown pe_type {self.pe_type}")
+        return torch.cat(parts, dim=-1)
 
     def __call__(self, noisy_data):
         n = noisy_data["node_mask"].sum(dim=1).unsqueeze(1) / self.max_n_nodes
@@ -51,7 +85,7 @@ class ExtraFeatures:
 
         elif self.features_type == "rrwp":
             E = noisy_data["E_t"].float()[..., 1:].sum(-1)  # bs, n, n
-            rrwp_edge_attr = self.RRWP(E, k=self.rrwp_steps)
+            rrwp_edge_attr = self._compute_pe(E, noisy_data["node_mask"])
             diag_index = torch.arange(rrwp_edge_attr.shape[1])
             rrwp_node_attr = rrwp_edge_attr[:, diag_index, diag_index, :]
             self.eigenfeatures = EigenFeatures(mode="all")
@@ -160,6 +194,73 @@ class RRWPFeatures:
             rrwp_list.append(cur_rrwp)
 
         return torch.stack(rrwp_list, -1)
+
+
+class ScatteringFeatures:
+    """Pairwise geometric-scattering positional encoding, drop-in alternative to RRWP.
+
+    Built from the same masked binary adjacency and the same safe 1/rowsum degree
+    handling as ``RRWPFeatures``. Uses the lazy random walk T = 0.5*(I + P) by
+    default (P = D^-1 A row-stochastic), which folds the spectrum from [-1, 1] to
+    [0, 1] so differenced dyadic powers (the wavelets) decay monotonically instead
+    of picking up sign-oscillation of slow modes on near-bipartite structure.
+
+    Output layout matches RRWP exactly: a (bs, n, n, C) edge tensor whose diagonal
+    is taken as the node tensor by the caller.
+
+      first-order  (primary):  C = J + 1   channels  -> stack of Psi_0..Psi_J
+      second-order (sub-flag): + J(J+1)/2  channels  -> M_{j,j'} = Psi_{j'} @ |Psi_j|, j' > j
+    """
+
+    def __init__(self, J=4, lazy=True, second_order=False):
+        self.J = J
+        self.lazy = lazy
+        self.second_order = second_order
+
+    def __call__(self, E, node_mask, J=None, lazy=None, second_order=None):
+        J = self.J if J is None else J
+        lazy = self.lazy if lazy is None else lazy
+        second_order = self.second_order if second_order is None else second_order
+
+        bs, n, _ = E.shape
+
+        # P = D^-1 A (row-stochastic), identical safe-degree handling to RRWP:
+        # zero-degree rows (isolated *and* padded nodes) get a 0 row, not inf.
+        degree = torch.zeros(bs, n, n, device=E.device)
+        to_fill = 1 / (E.sum(dim=-1).float())
+        to_fill[E.sum(dim=-1).float() == 0] = 0
+        degree = torch.diagonal_scatter(degree, to_fill, dim1=1, dim2=2)
+        P = degree @ E
+
+        id = torch.eye(n, device=E.device).unsqueeze(0).repeat(bs, 1, 1)
+        T = 0.5 * (id + P) if lazy else P
+
+        # Dyadic powers T^(2^m) for m = 0..J by repeated squaring.
+        powers = [T]  # powers[m] == T^(2^m); powers[0] == T^1
+        for _ in range(J):
+            powers.append(powers[-1] @ powers[-1])
+
+        # Wavelets: Psi_0 = I - T ; Psi_j = T^(2^(j-1)) - T^(2^j) for j = 1..J.
+        psis = [id - T]
+        for j in range(1, J + 1):
+            psis.append(powers[j - 1] - powers[j])
+
+        # Reuse the node mask: zero padded rows/cols in every Psi. Outer product
+        # of the node mask gives the valid-edge mask (bs, n, n).
+        mask = (node_mask.unsqueeze(1) * node_mask.unsqueeze(2)).to(E.dtype)
+        psis = [psi * mask for psi in psis]
+
+        channels = list(psis)  # first-order: J + 1 channels
+
+        if second_order:
+            # M_{j,j'} = Psi_{j'} @ |Psi_j| for j' > j. Inputs already masked, and
+            # matmul preserves the zeroed padded rows/cols; re-mask for safety.
+            abs_psis = [psi.abs() for psi in psis]
+            for j in range(J + 1):
+                for jp in range(j + 1, J + 1):
+                    channels.append((psis[jp] @ abs_psis[j]) * mask)
+
+        return torch.stack(channels, -1)
 
 
 class NodeCycleFeatures:

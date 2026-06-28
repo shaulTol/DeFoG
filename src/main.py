@@ -68,6 +68,10 @@ def main(cfg: DictConfig):
             cfg.model.extra_features,
             cfg.model.rrwp_steps,
             dataset_info=dataset_infos,
+            pe_type=cfg.model.pe_type,
+            scattering_J=cfg.model.scattering_J,
+            scattering_lazy=cfg.model.scattering_lazy,
+            scattering_second_order=cfg.model.scattering_second_order,
         )
         domain_features = DummyExtraFeatures()
 
@@ -78,7 +82,7 @@ def main(cfg: DictConfig):
         )
 
 
-    elif dataset_config["name"] in ["qm9", "guacamol", "moses", "zinc"]:
+    elif dataset_config["name"] in ["qm9", "guacamol", "moses", "zinc", "bbab"]:
         from metrics.molecular_metrics import (
             TrainMolecularMetrics,
             SamplingMolecularMetrics,
@@ -128,6 +132,17 @@ def main(cfg: DictConfig):
                 dataset_infos=dataset_infos,
                 evaluate_datasets=False,
             )
+        elif "bbab" in dataset_config["name"]:
+            from datasets import bbab_dataset
+
+            datamodule = bbab_dataset.BBABDataModule(cfg)
+            dataset_infos = bbab_dataset.BBABinfos(datamodule=datamodule, cfg=cfg)
+            dataset_smiles = bbab_dataset.get_smiles(
+                cfg=cfg,
+                datamodule=datamodule,
+                dataset_infos=dataset_infos,
+                evaluate_datasets=False,
+            )
         else:
             raise ValueError("Dataset not implemented")
 
@@ -135,6 +150,10 @@ def main(cfg: DictConfig):
             cfg.model.extra_features,
             cfg.model.rrwp_steps,
             dataset_info=dataset_infos,
+            pe_type=cfg.model.pe_type,
+            scattering_J=cfg.model.scattering_J,
+            scattering_lazy=cfg.model.scattering_lazy,
+            scattering_second_order=cfg.model.scattering_second_order,
         )
         domain_features = ExtraMolecularFeatures(dataset_infos=dataset_infos)
 
@@ -169,6 +188,10 @@ def main(cfg: DictConfig):
                 cfg.model.extra_features,
                 cfg.model.rrwp_steps,
                 dataset_info=dataset_infos,
+                pe_type=cfg.model.pe_type,
+                scattering_J=cfg.model.scattering_J,
+                scattering_lazy=cfg.model.scattering_lazy,
+                scattering_second_order=cfg.model.scattering_second_order,
             )
             if cfg.model.extra_features is not None
             else DummyExtraFeatures()

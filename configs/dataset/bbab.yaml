@@ -1,0 +1,7 @@
+name: 'bbab'           # ZINC BBAB tranche (~13.4k drug-like molecules)
+datadir: 'data/bbab/'
+remove_h: True
+random_subset: null
+pin_memory: False
+compute_fcd: True                 # Compute FCD scores
+aromatic: False                   # kekulized -> single/double/triple bond classes
