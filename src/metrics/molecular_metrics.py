@@ -289,7 +289,7 @@ class SamplingMolecularMetrics(nn.Module):
 
         # Scale-sensitive + per-atom-type metrics (BBAB pe_type comparison). Gated
         # so other datasets' logs are untouched; wrapped so it can never break a run.
-        if getattr(self.dataset_info, "name", "") == "bbab":
+        if getattr(self.dataset_info, "name", "") in ("bbab", "jbcd"):
             try:
                 ref_smiles = self.test_smiles if test else self.val_smiles
                 to_log.update(compute_scale_sensitive_metrics(all_smiles, ref_smiles))

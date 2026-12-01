@@ -26,19 +26,32 @@ class ExtraFeatures:
         scattering_J=4,
         scattering_lazy=True,
         scattering_second_order=False,
+        consec_K=5,
+        node_scatter=False,
+        node_scatter_J=4,
+        node_scatter_order=2,
     ):
         self.max_n_nodes = dataset_info.max_n_nodes
         self.ncycles = NodeCycleFeatures()
         self.features_type = extra_features_type
         self.rrwp_steps = rrwp_steps
+        self.node_scatter = node_scatter
+        self.NodeScattering = (
+            NodeScattering(J=node_scatter_J, order=node_scatter_order)
+            if node_scatter else None
+        )
         self.RRWP = RRWPFeatures()
         self.RWP = RRWPFeatures(normalize=False)
         self.pe_type = pe_type
+        self.scattering_J = scattering_J
+        self.consec_K = consec_K
         self.Scattering = ScatteringFeatures(
             J=scattering_J,
             lazy=scattering_lazy,
             second_order=scattering_second_order,
         )
+        # Matched trio for the wavelet-PE evaluation (shared lazy operator).
+        self.WalkPE = WalkPE(J=scattering_J, K=consec_K, lazy=scattering_lazy)
         if extra_features_type in ["eigenvalues", "all"]:
             self.eigenfeatures = EigenFeatures(mode=extra_features_type)
 
@@ -53,10 +66,21 @@ class ExtraFeatures:
         one place it is defined, so every consumer agrees.
         """
         parts = []
-        if self.pe_type in ("rrwp", "both"):
-            parts.append(self.RRWP(E, k=self.rrwp_steps))
-        if self.pe_type in ("scattering", "both"):
-            parts.append(self.Scattering(E, node_mask))
+        # --- matched trio for the wavelet-PE evaluation (shared lazy operator) ---
+        if self.pe_type == "consec":
+            parts.append(self.WalkPE(E, node_mask, mode="consec", K=self.consec_K))
+        elif self.pe_type == "dyadic":
+            parts.append(self.WalkPE(E, node_mask, mode="dyadic", J=self.scattering_J))
+        elif self.pe_type == "wavelet":
+            parts.append(self.WalkPE(E, node_mask, mode="wavelet", J=self.scattering_J))
+        elif self.pe_type == "scatter2":
+            parts.append(self.WalkPE(E, node_mask, mode="scatter2"))
+        # --- legacy conditions (used by the earlier molecular runs) ---
+        else:
+            if self.pe_type in ("rrwp", "both"):
+                parts.append(self.RRWP(E, k=self.rrwp_steps))
+            if self.pe_type in ("scattering", "both"):
+                parts.append(self.Scattering(E, node_mask))
         if not parts:
             raise ValueError(f"Unknown pe_type {self.pe_type}")
         return torch.cat(parts, dim=-1)
@@ -88,6 +112,9 @@ class ExtraFeatures:
             rrwp_edge_attr = self._compute_pe(E, noisy_data["node_mask"])
             diag_index = torch.arange(rrwp_edge_attr.shape[1])
             rrwp_node_attr = rrwp_edge_attr[:, diag_index, diag_index, :]
+            if self.node_scatter:  # Check B: add nonlinear scattering node features
+                ns = self.NodeScattering(E, noisy_data["node_mask"])
+                rrwp_node_attr = torch.cat((rrwp_node_attr, ns), dim=-1)
             self.eigenfeatures = EigenFeatures(mode="all")
 
             return utils.PlaceHolder(
@@ -261,6 +288,123 @@ class ScatteringFeatures:
                     channels.append((psis[jp] @ abs_psis[j]) * mask)
 
         return torch.stack(channels, -1)
+
+
+class WalkPE:
+    """Matched walk-based positional encodings for the wavelet-PE evaluation.
+
+    All three conditions share ONE operator -- the lazy walk M = 0.5*(I + D^-1 A) --
+    so only the *basis* differs (the brief's "only the PE changes" rule). Lazy is
+    mandatory here: Test-1's backbone is a cycle (bipartite), on which the raw walk
+    D^-1 A oscillates in sign across powers; lazying folds the spectrum to [0, 1].
+
+      consec  : [M^1, M^2, ..., M^K]                    -> K     channels (reach K,   linear)
+      dyadic  : [M^1, M^2, M^4, ..., M^{2^J}]           -> J + 1 channels (reach 2^J, log)
+      wavelet : [I-M, M-M^2, ..., M^{2^(J-1)}-M^{2^J}]  -> J + 1 channels (same span as dyadic)
+
+    Output: (bs, n, n, C) edge tensor in RRWP's layout; padded rows/cols zeroed.
+    Budget convention (equal TOTAL channels): consec K = J + 1 vs dyadic/wavelet J.
+    """
+
+    def __init__(self, mode="wavelet", J=4, K=5, lazy=True):
+        self.mode, self.J, self.K, self.lazy = mode, J, K, lazy
+
+    def _operator(self, E):
+        bs, n, _ = E.shape
+        rowsum = E.sum(dim=-1).float()
+        to_fill = 1 / rowsum
+        to_fill[rowsum == 0] = 0  # safe degree: isolated/padded -> 0 row, not inf
+        degree = torch.zeros(bs, n, n, device=E.device)
+        degree = torch.diagonal_scatter(degree, to_fill, dim1=1, dim2=2)
+        P = degree @ E
+        id = torch.eye(n, device=E.device).unsqueeze(0).repeat(bs, 1, 1)
+        T = 0.5 * (id + P) if self.lazy else P
+        return id, T
+
+    def __call__(self, E, node_mask, mode=None, J=None, K=None):
+        mode = self.mode if mode is None else mode
+        J = self.J if J is None else J
+        K = self.K if K is None else K
+        id, T = self._operator(E)
+        mask = (node_mask.unsqueeze(1) * node_mask.unsqueeze(2)).to(E.dtype)
+
+        if mode == "consec":
+            chans, cur = [], T
+            for _ in range(K):
+                chans.append(cur)
+                cur = cur @ T
+        elif mode in ("dyadic", "wavelet"):
+            powers = [T]  # powers[m] == T^(2^m)
+            for _ in range(J):
+                powers.append(powers[-1] @ powers[-1])
+            if mode == "dyadic":
+                chans = list(powers)  # J + 1
+            else:
+                chans = [id - T] + [powers[j - 1] - powers[j] for j in range(1, J + 1)]
+        elif mode == "scatter2":
+            # Pairwise second-order scattering (Test 4), C=8: 4 first-order
+            # {Psi_1,Psi_2,Psi_3,lowpass=M^8} + 4 second-order S_{j1,j2}=Psi_{j2}@|Psi_{j1}|.
+            powers = [T]  # M^1,2,4,8,16 (need M^16 for Psi_4)
+            for _ in range(4):
+                powers.append(powers[-1] @ powers[-1])
+            psi = [(powers[j - 1] - powers[j]) * mask for j in range(1, 5)]  # Psi_1..Psi_4
+            lowpass = powers[3] * mask  # M^8
+            ap = [p.abs() for p in psi]
+            chans = [
+                psi[0], psi[1], psi[2], lowpass,          # first-order
+                psi[1] @ ap[0],   # S_{1,2}
+                psi[2] @ ap[0],   # S_{1,3}
+                psi[2] @ ap[1],   # S_{2,3}
+                psi[3] @ ap[1],   # S_{2,4}
+            ]
+        else:
+            raise ValueError(f"Unknown WalkPE mode {mode}")
+
+        chans = [c * mask for c in chans]
+        return torch.stack(chans, -1)
+
+
+class NodeScattering:
+    """Geometric-scattering NODE features (Test-2 Check B): cascaded |Psi_j x| on a
+    node signal x, entering the node-feature slot -- NOT a pairwise bias. The modulus
+    makes this a genuinely NONLINEAR multiscale transform (unlike the linear pairwise
+    walk-PEs). Its budget is its own channel/param count, NOT matched to the trio.
+
+      order 1: [ |Psi_j x| ]_{j=0..J}                         -> J+1 node channels
+      order 2: + [ |Psi_j' |Psi_j x|| ]_{j'>j}                -> + J(J+1)/2 channels
+    Shared lazy operator M = 0.5*(I + D^-1 A), same masking as the pairwise PEs.
+    """
+
+    def __init__(self, J=4, lazy=True, order=2, signal="degree"):
+        self.J, self.lazy, self.order, self.signal = J, lazy, order, signal
+
+    def __call__(self, E, node_mask):
+        bs, n, _ = E.shape
+        rowsum = E.sum(dim=-1).float()
+        to_fill = 1 / rowsum
+        to_fill[rowsum == 0] = 0
+        degree = torch.diagonal_scatter(torch.zeros(bs, n, n, device=E.device),
+                                        to_fill, dim1=1, dim2=2)
+        P = degree @ E
+        id = torch.eye(n, device=E.device).unsqueeze(0).repeat(bs, 1, 1)
+        T = 0.5 * (id + P) if self.lazy else P
+        powers = [T]
+        for _ in range(self.J):
+            powers.append(powers[-1] @ powers[-1])
+        psis = [id - T] + [powers[j - 1] - powers[j] for j in range(1, self.J + 1)]
+
+        vmask = node_mask.unsqueeze(-1).to(E.dtype)  # (bs, n, 1)
+        deg = E.sum(dim=-1, keepdim=True).float()      # node signal
+        x = deg if self.signal == "degree" else torch.ones_like(deg)
+        x = x * vmask
+
+        s1 = [(psi @ x).abs() for psi in psis]  # first order: J+1 x (bs, n, 1)
+        feats = list(s1)
+        if self.order >= 2:
+            for j in range(len(psis)):
+                for jp in range(j + 1, len(psis)):
+                    feats.append((psis[jp] @ s1[j]).abs())
+        return torch.cat(feats, dim=-1) * vmask  # (bs, n, C)
 
 
 class NodeCycleFeatures:

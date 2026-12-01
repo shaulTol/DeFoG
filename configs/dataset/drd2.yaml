@@ -1,0 +1,9 @@
+name: 'drd2'            # DRD2 actives (CHEMBL217), <=50 heavy atoms, unconditional
+datadir: 'data/drd2/'
+smiles_file: 'DRD2_max50_smiles.txt'   # one canonical SMILES per line, under <datadir>/raw/
+atom_types: null       # null => auto-derive vocabulary from the data (13 types expected)
+remove_h: True
+random_subset: null
+pin_memory: False
+compute_fcd: False     # FCD needs fcd_torch + a reference set; off by default
+aromatic: True         # keep aromatic bond class (MOSES / GuacaMol style)

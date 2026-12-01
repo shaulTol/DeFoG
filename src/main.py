@@ -72,6 +72,10 @@ def main(cfg: DictConfig):
             scattering_J=cfg.model.scattering_J,
             scattering_lazy=cfg.model.scattering_lazy,
             scattering_second_order=cfg.model.scattering_second_order,
+            consec_K=cfg.model.consec_K,
+            node_scatter=cfg.model.node_scatter,
+            node_scatter_J=cfg.model.node_scatter_J,
+            node_scatter_order=cfg.model.node_scatter_order,
         )
         domain_features = DummyExtraFeatures()
 
@@ -82,7 +86,69 @@ def main(cfg: DictConfig):
         )
 
 
-    elif dataset_config["name"] in ["qm9", "guacamol", "moses", "zinc", "bbab"]:
+    elif dataset_config["name"] == "reach":
+        from datasets.synthetic_reach_dataset import ReachDataModule, ReachInfos
+        from metrics.reach_metrics import ReachSamplingMetrics
+        from analysis.visualization import NonMolecularVisualization
+
+        datamodule = ReachDataModule(cfg)
+        dataset_infos = ReachInfos(datamodule, cfg)
+        train_metrics = TrainAbstractMetricsDiscrete()
+        visualization_tools = NonMolecularVisualization(dataset_name="reach")
+        sampling_metrics = ReachSamplingMetrics(datamodule)
+
+        extra_features = ExtraFeatures(
+            cfg.model.extra_features,
+            cfg.model.rrwp_steps,
+            dataset_info=dataset_infos,
+            pe_type=cfg.model.pe_type,
+            scattering_J=cfg.model.scattering_J,
+            scattering_lazy=cfg.model.scattering_lazy,
+            scattering_second_order=cfg.model.scattering_second_order,
+            consec_K=cfg.model.consec_K,
+            node_scatter=cfg.model.node_scatter,
+            node_scatter_J=cfg.model.node_scatter_J,
+            node_scatter_order=cfg.model.node_scatter_order,
+        )
+        domain_features = DummyExtraFeatures()
+        dataset_infos.compute_input_output_dims(
+            datamodule=datamodule,
+            extra_features=extra_features,
+            domain_features=domain_features,
+        )
+
+    elif dataset_config["name"] == "hsbm":
+        from datasets.hsbm_dataset import HSBMDataModule, HSBMInfos
+        from metrics.hsbm_metrics import HSBMSamplingMetrics
+        from analysis.visualization import NonMolecularVisualization
+
+        datamodule = HSBMDataModule(cfg)
+        dataset_infos = HSBMInfos(datamodule, cfg)
+        train_metrics = TrainAbstractMetricsDiscrete()
+        visualization_tools = NonMolecularVisualization(dataset_name="hsbm")
+        sampling_metrics = HSBMSamplingMetrics(datamodule)
+
+        extra_features = ExtraFeatures(
+            cfg.model.extra_features,
+            cfg.model.rrwp_steps,
+            dataset_info=dataset_infos,
+            pe_type=cfg.model.pe_type,
+            scattering_J=cfg.model.scattering_J,
+            scattering_lazy=cfg.model.scattering_lazy,
+            scattering_second_order=cfg.model.scattering_second_order,
+            consec_K=cfg.model.consec_K,
+            node_scatter=cfg.model.node_scatter,
+            node_scatter_J=cfg.model.node_scatter_J,
+            node_scatter_order=cfg.model.node_scatter_order,
+        )
+        domain_features = DummyExtraFeatures()
+        dataset_infos.compute_input_output_dims(
+            datamodule=datamodule,
+            extra_features=extra_features,
+            domain_features=domain_features,
+        )
+
+    elif dataset_config["name"] in ["qm9", "guacamol", "moses", "zinc", "bbab", "jbcd", "drd2"]:
         from metrics.molecular_metrics import (
             TrainMolecularMetrics,
             SamplingMolecularMetrics,
@@ -143,6 +209,28 @@ def main(cfg: DictConfig):
                 dataset_infos=dataset_infos,
                 evaluate_datasets=False,
             )
+        elif "jbcd" in dataset_config["name"]:
+            from datasets import tranche_dataset
+
+            datamodule = tranche_dataset.TrancheDataModule(cfg)
+            dataset_infos = tranche_dataset.TrancheInfos(datamodule=datamodule, cfg=cfg)
+            dataset_smiles = tranche_dataset.get_smiles(
+                cfg=cfg,
+                datamodule=datamodule,
+                dataset_infos=dataset_infos,
+                evaluate_datasets=False,
+            )
+        elif dataset_config["name"] == "drd2":
+            from datasets import drd2_dataset
+
+            datamodule = drd2_dataset.DRD2DataModule(cfg)
+            dataset_infos = drd2_dataset.DRD2infos(datamodule=datamodule, cfg=cfg)
+            dataset_smiles = drd2_dataset.get_smiles(
+                cfg=cfg,
+                datamodule=datamodule,
+                dataset_infos=dataset_infos,
+                evaluate_datasets=False,
+            )
         else:
             raise ValueError("Dataset not implemented")
 
@@ -154,6 +242,10 @@ def main(cfg: DictConfig):
             scattering_J=cfg.model.scattering_J,
             scattering_lazy=cfg.model.scattering_lazy,
             scattering_second_order=cfg.model.scattering_second_order,
+            consec_K=cfg.model.consec_K,
+            node_scatter=cfg.model.node_scatter,
+            node_scatter_J=cfg.model.node_scatter_J,
+            node_scatter_order=cfg.model.node_scatter_order,
         )
         domain_features = ExtraMolecularFeatures(dataset_infos=dataset_infos)
 
@@ -192,6 +284,10 @@ def main(cfg: DictConfig):
                 scattering_J=cfg.model.scattering_J,
                 scattering_lazy=cfg.model.scattering_lazy,
                 scattering_second_order=cfg.model.scattering_second_order,
+            consec_K=cfg.model.consec_K,
+            node_scatter=cfg.model.node_scatter,
+            node_scatter_J=cfg.model.node_scatter_J,
+            node_scatter_order=cfg.model.node_scatter_order,
             )
             if cfg.model.extra_features is not None
             else DummyExtraFeatures()
@@ -260,6 +356,7 @@ def main(cfg: DictConfig):
         devices=cfg.general.gpus if use_gpu else 1,
         max_epochs=cfg.train.n_epochs,
         check_val_every_n_epoch=cfg.general.check_val_every_n_epochs,
+        num_sanity_val_steps=getattr(cfg.general, "num_sanity_val_steps", 2),
         fast_dev_run=name == "debug",
         enable_progress_bar=False,
         callbacks=callbacks,

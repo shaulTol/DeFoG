@@ -12,3 +12,5 @@ optimizer: adamw # adamw,nadamw,nadam => nadamw for large batches, see http://ar
 seed: 0
 
 time_distortion: "identity"  # 'identity', 'cosine', polyinc, polydec
+lr_decay: False
+edge_weight: 1.0

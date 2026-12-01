@@ -70,8 +70,25 @@ class GraphDiscreteFlowModel(pl.LightningModule):
 
         self.train_loss = TrainLossDiscrete(
             self.cfg.model.lambda_train,
+            edge_weight=getattr(self.cfg.train, "edge_weight", 1.0),
         )
 
+        # Attention-bias PE ingestion (opt-in): feed the pairwise PE directly into
+        # the attention logits. pe_dim>0 only when the flag is on.
+        self.attn_bias_pe = getattr(cfg.model, "attn_bias_pe", False)
+        self.sample_pe_teacher_forced = getattr(cfg.model, "sample_pe_teacher_forced", False)
+        self._tf_pe = None  # cached ground-truth PE for the teacher-forced diagnostic
+        # Option 2: recompute PE on the model's predicted clean graph x_hat_1 during sampling.
+        self.sample_pe_source = getattr(cfg.model, "sample_pe_source", "partial")
+        self.sample_pe_k = getattr(cfg.model, "sample_pe_k", 5)
+        self.sample_pe_warmup = getattr(cfg.model, "sample_pe_warmup", 0.2)
+        self._xhat_pe = None    # cached PE built from x_hat_1
+        self._xhat_step = 0     # denoising-step counter within a sample_batch
+        # x_hat_1 decoding: 'argmax' (default) or 'topk' (top-K edges by marginal, K=below)
+        self.sample_pe_xhat1_decode = getattr(cfg.model, "sample_pe_xhat1_decode", "argmax")
+        self.sample_pe_xhat1_topk = getattr(cfg.model, "sample_pe_xhat1_topk", 0)
+        self.sample_pe_xhat1_tau = getattr(cfg.model, "sample_pe_xhat1_tau", 0.5)
+        pe_dim = getattr(dataset_infos, "pe_channels", 0) if self.attn_bias_pe else 0
         self.model = GraphTransformer(
             n_layers=cfg.model.n_layers,
             input_dims=self.input_dims,
@@ -80,6 +97,7 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             output_dims=self.output_dims,
             act_fn_in=nn.ReLU(),
             act_fn_out=nn.ReLU(),
+            pe_dim=pe_dim,
         )
 
         self.save_hyperparameters(
@@ -116,6 +134,9 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         )
 
     def training_step(self, data, i):
+        if i % 50 == 0:
+            print(f"HEARTBEAT ep={self.current_epoch} step={i} "
+                  f"gstep={self.global_step} t={time.strftime('%H:%M:%S')}", flush=True)
         if data.edge_index.numel() == 0:
             self.print("Found a batch with no edges. Skipping.")
             return
@@ -158,12 +179,20 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         return {"loss": loss}
 
     def configure_optimizers(self):
-        return torch.optim.AdamW(
+        optimizer = torch.optim.AdamW(
             self.parameters(),
             lr=self.cfg.train.lr,
             amsgrad=True,
             weight_decay=self.cfg.train.weight_decay,
         )
+        # Optional cosine LR decay: gentler late training so a found conditioned
+        # solution isn't knocked back out by large steps (reach task).
+        if getattr(self.cfg.train, "lr_decay", False):
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=self.cfg.train.n_epochs, eta_min=self.cfg.train.lr * 0.1
+            )
+            return {"optimizer": optimizer, "lr_scheduler": scheduler}
+        return optimizer
 
     def on_fit_start(self) -> None:
         self.train_iterations = len(self.trainer.datamodule.train_dataloader())
@@ -209,11 +238,15 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         if self.val_counter % self.cfg.general.sample_every_val == 0:
             print("Starting to sample")
             samples, labels = self.sample(
-                is_test=False, save_samples=False, save_visualization=True
+                is_test=False, save_samples=False,
+                save_visualization=getattr(self.cfg.general, "save_visualization", True),
             )
             to_log = self.evaluate_samples(
                 samples=samples, labels=labels, is_test=False
             )
+            if wandb.run is not None:  # log scalar metrics (incl hier/*, G1_nmi) to wandb
+                wandb.log({k: v for k, v in to_log.items()
+                           if isinstance(v, (int, float))}, commit=False)
 
             # Store results
             filename = os.path.join(
@@ -245,9 +278,12 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             samples, labels = self.sample(
                 is_test=True,
                 save_samples=self.cfg.general.save_samples,
-                save_visualization=True,
+                save_visualization=getattr(self.cfg.general, "save_visualization", True),
             )
             to_log = self.evaluate_samples(samples=samples, labels=labels, is_test=True)
+            if wandb.run is not None:  # log scalar metrics (incl hier/*, G1_nmi) to wandb
+                wandb.log({k: v for k, v in to_log.items()
+                           if isinstance(v, (int, float))}, commit=False)
 
             # Store results
             filename = os.path.join(
@@ -412,6 +448,23 @@ class GraphDiscreteFlowModel(pl.LightningModule):
 
         return to_log
 
+    def _force_ring(self, E):
+        """Edge-completion setup (reach task): clamp the canonical n-cycle edges to
+        'present' so the ring is GIVEN, never noised. The model only generates the
+        chord/decoys, and the PE is always computed on a clean ring (real distances).
+        E: (bs, n, n, de) one-hot. No-op for non-reach datasets."""
+        if "reach" not in self.cfg.dataset.name:
+            return E
+        bs, n, _, de = E.shape
+        idx = torch.arange(n, device=E.device)
+        nxt = (idx + 1) % n
+        present = torch.zeros(de, device=E.device, dtype=E.dtype)
+        present[1] = 1.0  # edge class 1 = 'present' (marginal transition, 2 edge types)
+        E = E.clone()
+        E[:, idx, nxt, :] = present
+        E[:, nxt, idx, :] = present
+        return E
+
     def apply_noise(self, X, E, y, node_mask, t=None):
         """Sample noise and apply it to the data."""
 
@@ -439,6 +492,7 @@ class GraphDiscreteFlowModel(pl.LightningModule):
 
         # step 5 - create the PlaceHolder
         z_t = utils.PlaceHolder(X=X_t, E=E_t, y=y).type_as(X_t).mask(node_mask)
+        z_t.E = self._force_ring(z_t.E)  # ring is given, not noised (reach edge-completion)
 
         noisy_data = {
             "t": t_float,
@@ -451,10 +505,60 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         return noisy_data
 
     def forward(self, noisy_data, extra_data, node_mask):
+        pe_E = extra_data.E
+        if getattr(self, "sample_pe_teacher_forced", False) and not self.training:
+            # DIAGNOSTIC ONLY: during sampling, feed the PE computed on the GROUND-TRUTH
+            # (overfit) graph at every step instead of on the partial/noisy graph.
+            pe_E = self._teacher_forced_pe(noisy_data, extra_data.E)
+        elif (getattr(self, "sample_pe_source", "partial") == "xhat1"
+              and not self.training and self._xhat_pe is not None):
+            # Option 2: use the PE cached from the model's predicted clean graph x_hat_1.
+            pe_E = self._xhat_pe.to(extra_data.E.dtype).expand(
+                extra_data.E.shape[0], -1, -1, -1)
         X = torch.cat((noisy_data["X_t"], extra_data.X), dim=2).float()
-        E = torch.cat((noisy_data["E_t"], extra_data.E), dim=3).float()
+        E = torch.cat((noisy_data["E_t"], pe_E), dim=3).float()
         y = torch.hstack((noisy_data["y_t"], extra_data.y)).float()
-        return self.model(X, E, y, node_mask)
+        pe = pe_E.float() if self.attn_bias_pe else None
+        if pe is not None and getattr(self.cfg.model, "pe_channel_norm", False):
+            # Per-graph, per-channel std normalization of the PE before W_b.
+            # Equalizes channel scale (conditioning only, not information) so
+            # small-magnitude channels (e.g. wavelet high-j bands) get a bias/
+            # gradient path comparable to raw dyadic/consec powers. Identical
+            # across all PE types (budget-matching rule).
+            std = pe.std(dim=(1, 2), keepdim=True)  # (bs,1,1,C) per graph/channel
+            pe = pe / (std + 1e-5)
+        if os.environ.get("PE_DEBUG") and pe is not None and not self.training:
+            try:
+                tval = float(torch.as_tensor(noisy_data.get("t", -1)).flatten()[0])
+            except Exception:
+                tval = -1.0
+            print(f"PE_FP t={tval:.4f} norm={float(pe.norm()):.5f} "
+                  f"teacher={self.sample_pe_teacher_forced}", flush=True)
+        return self.model(X, E, y, node_mask, pe=pe)
+
+    def _teacher_forced_pe(self, noisy_data, ref_E):
+        """DIAGNOSTIC: PE tensor from the ground-truth (overfit) hSBM graph, cached.
+        Returns same shape as ref_E (extra_data.E), broadcast over the batch."""
+        E_t = noisy_data["E_t"]
+        bs, n = E_t.shape[0], E_t.shape[1]
+        if (getattr(self, "_tf_pe", None) is None
+                or self._tf_pe.shape[1] != n or self._tf_pe.shape[-1] != ref_E.shape[-1]):
+            import networkx as nx
+            from datasets.hsbm_dataset import make_hsbm_graph
+            A = torch.tensor(nx.to_numpy_array(make_hsbm_graph(7)[0]),
+                             device=E_t.device, dtype=E_t.dtype)
+            Egt = torch.zeros(bs, n, n, E_t.shape[-1], device=E_t.device, dtype=E_t.dtype)
+            Egt[..., 0] = 1.0 - A
+            Egt[..., 1] = A
+            # keep all other keys (t, X_t, y_t, node_mask); only the graph changes.
+            gd = {**noisy_data, "E_t": Egt}
+            self._tf_pe = self.compute_extra_data(gd).E.detach()[:1]
+        return self._tf_pe.to(ref_E.dtype).expand(bs, -1, -1, -1)
+
+    def _pe_from_dense_E(self, noisy_data, ref_E, E_onehot):
+        """PE tensor (extra_data.E) computed from a given one-hot edge tensor."""
+        gd = {**noisy_data, "E_t": E_onehot}
+        return self.compute_extra_data(gd).E.detach()
 
     @torch.no_grad()
     def sample_batch(
@@ -508,9 +612,17 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             elif "tls" in self.cfg.dataset.name:
                 z_T.y = torch.zeros(batch_size, 1).to(self.device)
                 z_T.y[: batch_size // 2] = 1
+            elif "reach" in self.cfg.dataset.name:
+                # balanced sweep over d so every batch evaluates all spans; label = log2(d)
+                d_values = [2, 4, 8, 16, 32]
+                ys = [float(np.log2(d)) for d in d_values]
+                reps = batch_size // len(ys) + 1
+                col = torch.tensor((ys * reps)[:batch_size], dtype=torch.float)
+                z_T.y = col.unsqueeze(1).to(self.device)
             else:
                 raise NotImplementedError
         X, E, y = z_T.X, z_T.E, z_T.y
+        E = self._force_ring(E)  # ring given at sampling start (reach edge-completion)
 
         # Init chain storing variables
         assert (E == torch.transpose(E, 1, 2)).all()
@@ -529,6 +641,10 @@ class GraphDiscreteFlowModel(pl.LightningModule):
             chain_X[0] = sampled_initial.X[:keep_chain]
             chain_E[0] = sampled_initial.E[:keep_chain]
             chain_times[0] = torch.zeros((keep_chain))
+
+        # Option 2: reset the x_hat_1 PE cache for this batch (fresh per graph).
+        self._xhat_pe = None
+        self._xhat_step = 0
 
         for t_int in tqdm(range(0, self.cfg.sample.sample_steps)):
             # this state
@@ -562,7 +678,8 @@ class GraphDiscreteFlowModel(pl.LightningModule):
                 node_mask,
             )
 
-            X, E, y = sampled_s.X, sampled_s.E, sampled_s.y
+            sampled_s.E = self._force_ring(sampled_s.E)  # clamp ring in the STATE, so
+            X, E, y = sampled_s.X, sampled_s.E, sampled_s.y  # both PE and final output keep it
 
             # Save the first keep_chain graphs
             chain_X[write_index] = discrete_sampled_s.X[:keep_chain]
@@ -693,6 +810,58 @@ class GraphDiscreteFlowModel(pl.LightningModule):
         # Normalize predictions
         pred_X = F.softmax(pred.X, dim=-1)  # bs, n, d0
         pred_E = F.softmax(pred.E, dim=-1)  # bs, n, n, d0
+
+        # Option 2: refresh the PE cached from x_hat_1 every k steps, after a warmup
+        # fraction (early x_hat_1 is degenerate). The refreshed PE feeds the NEXT step.
+        if (getattr(self, "sample_pe_source", "partial") == "xhat1"
+                and not self.training):
+            warmup = int(self.sample_pe_warmup * self.sample_T)
+            if (self._xhat_step >= warmup
+                    and (self._xhat_step - warmup) % self.sample_pe_k == 0):
+                m = 0.5 * (pred_E[..., 1] + pred_E[..., 1].transpose(1, 2))  # sym marginal
+                Kexp = int(getattr(self, "sample_pe_xhat1_topk", 0)) or None
+                iu = torch.triu_indices(n, n, offset=1, device=m.device)
+                if os.environ.get("PE_DEBUG") and Kexp:
+                    v = m[0, iu[0], iu[1]]
+                    tk = v.topk(min(Kexp, v.numel())).values
+                    rest_n = v.numel() - tk.numel()
+                    rmean = v.sort().values[:rest_n].mean().item() if rest_n > 0 else 0.0
+                    print(f"MARGINAL_CHECK step={self._xhat_step} "
+                          f"topK_mean={tk.mean().item():.4f} rest_mean={rmean:.4f} "
+                          f"K={Kexp}", flush=True)
+                decode = getattr(self, "sample_pe_xhat1_decode", "argmax")
+                tau = float(getattr(self, "sample_pe_xhat1_tau", 0.5))
+                Kd = Kexp or 1743
+                eye = torch.eye(n, device=m.device)
+                # confidence = mean marginal of the top-K candidate edges (scalar)
+                conf = m[:, iu[0], iu[1]].topk(min(Kd, iu.shape[1]), dim=1).values.mean().item()
+
+                def topk_A():
+                    v = m[:, iu[0], iu[1]]
+                    kth = v.topk(min(Kd, v.shape[1]), dim=1).values[:, -1].view(bs, 1, 1)
+                    return (m >= kth).to(E_t.dtype) * (1.0 - eye)
+
+                if decode == "topk":
+                    A = topk_A()
+                elif decode == "threshold":
+                    A = (m >= tau).to(E_t.dtype) * (1.0 - eye)
+                elif decode == "scheduled":
+                    # sparse permissive backbone until confident, then top-K
+                    A = topk_A() if conf >= 0.5 else (m >= tau).to(E_t.dtype) * (1.0 - eye)
+                else:  # argmax
+                    A = (pred_E.argmax(-1) >= 1).to(E_t.dtype)
+
+                E_oh = torch.zeros_like(E_t)
+                E_oh[..., 0] = 1.0 - A
+                E_oh[..., 1] = A
+                self._xhat_pe = self._pe_from_dense_E(noisy_data, extra_data.E, E_oh)[:1]
+                if os.environ.get("PE_DEBUG"):
+                    ne = A[0].sum().item()
+                    selm = (m[0] * A[0]).sum().item() / max(1.0, ne)
+                    print(f"XHAT1_PE step={self._xhat_step} edges={int(ne / 2)} "
+                          f"sel_marg={selm:.4f} conf={conf:.4f} decode={decode}", flush=True)
+            self._xhat_step += 1
+
         limit_x = self.limit_dist.X
         limit_e = self.limit_dist.E
 
@@ -715,6 +884,11 @@ class GraphDiscreteFlowModel(pl.LightningModule):
 
             pred_X = F.softmax(pred.X, dim=-1)  # bs, n, d0
             pred_E = F.softmax(pred.E, dim=-1)  # bs, n, n, d0
+
+            # BUGFIX: use the *unconditional* prediction for the uncond rate matrix.
+            # Previously G_1_pred still held the conditional prediction, so
+            # R_uncond == R_cond and classifier-free guidance was a no-op.
+            G_1_pred = pred_X, pred_E
 
             R_t_X_uncond, R_t_E_uncond = (
                 self.rate_matrix_designer.compute_graph_rate_matrix(

@@ -1,0 +1,49 @@
+# @package _global_
+# Test-4: multi-scale generation on large hierarchical SBM (n=480, diam~32 >> C=8).
+# Unconditional. All 4 PE arms via the validated attn-bias path at C=8 (budget-matched).
+general:
+    name : 'hsbm'
+    gpus : 1
+    wandb: 'online'
+    conditional: False
+    guidance_weight: 0.0
+    target: null
+    resume: null
+    test_only: null
+    check_val_every_n_epochs: 200      # wall-time-safe: TIMEOUT still leaves mature evals
+    val_check_interval: null
+    sample_every_val: 1
+    samples_to_generate: 40
+    samples_to_save: 0
+    chains_to_save: 0
+    final_model_samples_to_generate: 40
+    final_model_samples_to_save: 0
+    final_model_chains_to_save: 0
+    num_sample_fold: 1
+    log_every_steps: 50
+train:
+    optimizer: adamw
+    n_epochs: 10000
+    batch_size: 2
+    save_model: True
+    lr: 2e-4
+    num_workers: 4
+    time_distortion: 'polydec'
+sample:
+    time_distortion: 'polydec'
+    omega: 0.0
+    eta: 0
+model:
+    n_layers: 8
+    type: 'discrete'
+    transition: 'marginal'
+    model: 'graph_tf'
+    extra_features: 'rrwp'
+    attn_bias_pe: True                 # validated ingestion path (CP0-2)
+    hidden_mlp_dims: { 'X': 128, 'E': 128, 'y': 128}
+    rrwp_steps: 12
+    hidden_dims: { 'dx': 128, 'de': 64, 'dy': 64, 'n_head': 8, 'dim_ffX': 128, 'dim_ffE': 128, 'dim_ffy': 128}
+    pe_type: 'wavelet'                 # consec | dyadic | wavelet | scatter2 (per arm)
+    scattering_J: 7                    # C=8 for dyadic/wavelet (J+1)
+    scattering_lazy: True
+    consec_K: 8                        # C=8 for consec

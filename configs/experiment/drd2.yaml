@@ -1,0 +1,53 @@
+# @package _global_
+# DeFoG on DRD2 (unconditional, native marginal mode) -- validity-ceiling probe
+# vs the SCULPT FBD decoder (73% strict / 75% charge-corrected on DRD2).
+# Molecular defaults kept from the drug-like configs (moses/guacamol): 12 layers,
+# extra_features='rrwp', ExtraMolecularFeatures domain features, marginal
+# transition/source, lambda_train=[5,0].
+general:
+    name : 'drd2'
+    gpus : 1
+    wandb: 'disabled'          # flip to 'online' if you want W&B logging
+    remove_h: True
+    resume: null
+    test_only: null
+    check_val_every_n_epochs: 5
+    val_check_interval: null
+    sample_every_val: 4
+    samples_to_generate: 256
+    samples_to_save: 20
+    chains_to_save: 5
+    log_every_steps: 50
+
+    # >= 1000 unconditional samples at final test (task step 4)
+    final_model_samples_to_generate: 1000
+    final_model_samples_to_save: 50
+    final_model_chains_to_save: 20
+train:
+    optimizer: adamw
+    n_epochs: 500              # budget knob; report actual epochs/steps/wall-time
+    batch_size: 256
+    save_model: True
+    lr: 2e-4
+    num_workers: 4
+    time_distortion: 'polydec'
+sample:
+    time_distortion: 'polydec'
+    # drug-like defaults; ALSO report eta=0, omega=0 via CLI override:
+    #   sample.eta=0 sample.omega=0
+    omega: 0.5
+    eta: 200
+    sample_steps: 50           # task default; also try 100 / 500 via CLI override
+model:
+    n_layers: 12
+    type: 'discrete'
+    transition: 'marginal'                          # marginal transition + source
+    model: 'graph_tf'
+    extra_features: 'rrwp'
+    pe_type: 'rrwp'
+    lambda_train: [5, 0]
+
+    hidden_mlp_dims: { 'X': 256, 'E': 128, 'y': 256}
+    rrwp_steps: 20
+
+    hidden_dims: { 'dx': 256, 'de': 64, 'dy': 128, 'n_head': 8, 'dim_ffX': 256, 'dim_ffE': 128, 'dim_ffy': 256}

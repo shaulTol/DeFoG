@@ -1,0 +1,9 @@
+name: 'reach'          # Test-1 synthetic reach diagnostic (cycle + planted span-d shortcut)
+datadir: 'data/reach/'
+n_nodes: 128
+count_train: 512       # per d ; 5 d-values -> 2560 train graphs
+count_val: 64
+count_test: 64
+remove_h: null
+pin_memory: False
+overfit_d: null

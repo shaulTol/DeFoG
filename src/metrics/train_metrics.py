@@ -25,9 +25,10 @@ class EdgeMSE(MeanSquaredError):
 class TrainLossDiscrete(nn.Module):
     """Train with Cross entropy"""
 
-    def __init__(self, lambda_train, kld=False):
+    def __init__(self, lambda_train, kld=False, edge_weight=1.0):
         super().__init__()
         self.lambda_train = lambda_train
+        self.edge_weight = float(edge_weight)  # class weight on the 'edge' class
         if not kld:
             self.node_loss = CrossEntropyMetric()
             self.edge_loss = CrossEntropyMetric()
@@ -74,7 +75,19 @@ class TrainLossDiscrete(nn.Module):
         flat_pred_E = masked_pred_E[mask_E, :]
 
         loss_X = self.node_loss(flat_pred_X, flat_true_X) if true_X.numel() > 0 else 0.0
-        loss_E = self.edge_loss(flat_pred_E, flat_true_E) if true_E.numel() > 0 else 0.0
+        if true_E.numel() > 0:
+            if self.edge_weight != 1.0:
+                # Class-balance: upweight the 'edge' class so the rare chord isn't
+                # swamped by the ~60x more numerous no-edge pairs. Global, identical
+                # across PE conditions; value set from the no-edge:edge count ratio.
+                is_edge = flat_true_E.argmax(dim=-1) >= 1
+                w = torch.where(is_edge, self.edge_weight, 1.0).to(flat_pred_E.dtype)
+                w = w / w.mean()  # keep overall loss scale ~unchanged
+                loss_E = self.edge_loss(flat_pred_E, flat_true_E, weight=w)
+            else:
+                loss_E = self.edge_loss(flat_pred_E, flat_true_E)
+        else:
+            loss_E = 0.0
         loss_y = self.y_loss(pred_y, true_y) if pred_y.numel() > 0 else 0.0
 
         if log:

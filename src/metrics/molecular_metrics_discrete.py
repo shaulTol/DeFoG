@@ -104,6 +104,11 @@ class SiCE(CEPerClass):
         super().__init__(i)
 
 
+class SnCE(CEPerClass):
+    def __init__(self, i):
+        super().__init__(i)
+
+
 class NoBondCE(CEPerClass):
     def __init__(self, i):
         super().__init__(i)
@@ -147,11 +152,15 @@ class AtomMetricsCE(MetricCollection):
             "S": SulfurCE,
             "Se": SeCE,
             "Si": SiCE,
+            "Sn": SnCE,
         }
 
         metrics_list = []
         for i, atom_type in enumerate(atom_decoder):
-            metrics_list.append(class_dict[atom_type](i))
+            # Fall back to a generic per-class CE for any atom type without a
+            # dedicated named class (keeps rare atoms, e.g. BBAB's Sn, from crashing).
+            metric_cls = class_dict.get(atom_type, CEPerClass)
+            metrics_list.append(metric_cls(i))
         super().__init__(metrics_list)
 
 

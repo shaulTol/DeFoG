@@ -1,0 +1,10 @@
+name: 'jbcd'            # ZINC JBCD tranche (~4.3k large fused-polycyclic molecules)
+datadir: 'data/jbcd/'
+tranche_npy: 'JBCD.npy'
+atom_types: ['C', 'O', 'N', 'S', 'F', 'Cl', 'P']
+max_n_nodes: 36
+remove_h: True
+random_subset: null
+pin_memory: False
+compute_fcd: True
+aromatic: False

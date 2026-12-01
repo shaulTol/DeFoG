@@ -1,0 +1,45 @@
+# @package _global_
+# 3-way pe_type ablation (rrwp / scattering-1st / scattering-2nd) on JBCD:
+# large fused-polycyclic molecules (diam up to 23) where the non-linear modulus
+# and higher J should matter more than on BBAB.
+general:
+    name : 'jbcd'
+    gpus : 1
+    wandb: 'online'
+    remove_h: True
+    resume: null
+    test_only: null
+    check_val_every_n_epochs: 5
+    val_check_interval: null
+    sample_every_val: 2
+    samples_to_generate: 256
+    samples_to_save: 20
+    chains_to_save: 5
+    log_every_steps: 50
+    final_model_samples_to_generate: 1024
+    final_model_samples_to_save: 50
+    final_model_chains_to_save: 20
+train:
+    optimizer: adamw
+    n_epochs: 100
+    batch_size: 128
+    save_model: True
+    lr: 2e-4
+    num_workers: 4
+    time_distortion: 'polydec'
+sample:
+    time_distortion: 'polydec'
+    omega: 0.1
+    eta: 300
+model:
+    n_layers: 8
+    type: 'discrete'
+    transition: 'marginal'
+    model: 'graph_tf'
+    hidden_mlp_dims: { 'X': 256, 'E': 128, 'y': 256}
+    rrwp_steps: 12
+    hidden_dims: { 'dx': 256, 'de': 64, 'dy': 128, 'n_head': 8, 'dim_ffX': 256, 'dim_ffE': 128, 'dim_ffy': 256}
+    pe_type: 'rrwp'
+    scattering_J: 5                 # diam up to 23 -> reach 2^5=32 is meaningful here
+    scattering_lazy: True
+    scattering_second_order: False

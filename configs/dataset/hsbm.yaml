@@ -1,0 +1,8 @@
+name: 'hsbm'           # Test-4 hierarchical SBM (n=480, diameter~32, 3 recoverable levels)
+datadir: 'data/hsbm/'
+count_train: 200
+count_val: 40
+count_test: 40
+remove_h: null
+pin_memory: False
+overfit: False         # G1: set True to memorize ONE fixed hSBM graph

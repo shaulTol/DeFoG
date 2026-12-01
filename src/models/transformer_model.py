@@ -37,11 +37,12 @@ class XEyTransformerLayer(nn.Module):
         layer_norm_eps: float = 1e-5,
         device=None,
         dtype=None,
+        pe_dim: int = 0,
     ) -> None:
         kw = {"device": device, "dtype": dtype}
         super().__init__()
 
-        self.self_attn = NodeEdgeBlock(dx, de, dy, n_head, **kw)
+        self.self_attn = NodeEdgeBlock(dx, de, dy, n_head, pe_dim=pe_dim, **kw)
 
         self.linX1 = Linear(dx, dim_ffX, **kw)
         self.linX2 = Linear(dim_ffX, dx, **kw)
@@ -69,16 +70,17 @@ class XEyTransformerLayer(nn.Module):
 
         self.activation = F.relu
 
-    def forward(self, X: Tensor, E: Tensor, y, node_mask: Tensor):
+    def forward(self, X: Tensor, E: Tensor, y, node_mask: Tensor, pe=None):
         """Pass the input through the encoder layer.
         X: (bs, n, d)
         E: (bs, n, n, d)
         y: (bs, dy)
         node_mask: (bs, n) Mask for the src keys per batch (optional)
+        pe: (bs, n, n, C) pairwise PE for the additive attention bias (optional)
         Output: newX, newE, new_y with the same shape.
         """
 
-        newX, newE, new_y = self.self_attn(X, E, y, node_mask=node_mask)
+        newX, newE, new_y = self.self_attn(X, E, y, node_mask=node_mask, pe=pe)
 
         newX_d = self.dropoutX1(newX)
         X = self.normX1(X + newX_d)
@@ -110,9 +112,14 @@ class XEyTransformerLayer(nn.Module):
 class NodeEdgeBlock(nn.Module):
     """Self attention layer that also updates the representations on the edges."""
 
-    def __init__(self, dx, de, dy, n_head, **kwargs):
+    def __init__(self, dx, de, dy, n_head, pe_dim=0, **kwargs):
         super().__init__()
         assert dx % n_head == 0, f"dx: {dx} -- nhead: {n_head}"
+        # Additive attention-logit bias from the pairwise PE (P -> per-head bias).
+        # Zero-initialized => exact baseline at step 0. bias-free. pe_dim=0 disables.
+        self.attn_bias = Linear(pe_dim, n_head, bias=False) if pe_dim > 0 else None
+        if self.attn_bias is not None:
+            nn.init.zeros_(self.attn_bias.weight)
         self.dropout_attn = Dropout(0.1)
         self.dropout_X = Dropout(0.1)
         self.dropout_E = Dropout(0.1)
@@ -150,12 +157,13 @@ class NodeEdgeBlock(nn.Module):
         self.e_out = Linear(dx, de)
         self.y_out = nn.Sequential(nn.Linear(dy, dy), nn.ReLU(), nn.Linear(dy, dy))
 
-    def forward(self, X, E, y, node_mask):
+    def forward(self, X, E, y, node_mask, pe=None):
         """
         :param X: bs, n, d        node features
         :param E: bs, n, n, d     edge features
         :param y: bs, dz           global features
         :param node_mask: bs, n
+        :param pe: bs, n, n, C     pairwise PE for the additive attention bias (opt)
         :return: newX, newE, new_y with the same shape.
         """
         bs, n, _ = X.shape
@@ -204,6 +212,12 @@ class NodeEdgeBlock(nn.Module):
         # Output E
         newE = self.e_out(newE) * e_mask1 * e_mask2  # bs, n, n, de
         flow_matching_utils.assert_correctly_masked(newE, e_mask1 * e_mask2)
+
+        # Additive PE bias on the attention logits ONLY (newE above is unbiased).
+        # bias: (bs, n, n, n_head) -> broadcast over the df axis of Y.
+        if self.attn_bias is not None and pe is not None:
+            bias = self.attn_bias(pe) * e_mask1 * e_mask2  # (bs, n, n, n_head)
+            Y = Y + bias.unsqueeze(-1)
 
         # Compute attentions. attn is still (bs, n, n, n_head, df)
         softmax_mask = e_mask2.expand(-1, n, -1, self.n_head)  # bs, 1, n, 1
@@ -257,9 +271,11 @@ class GraphTransformer(nn.Module):
         output_dims: dict,
         act_fn_in: nn.ReLU(),
         act_fn_out: nn.ReLU(),
+        pe_dim: int = 0,
     ):
         super().__init__()
         self.n_layers = n_layers
+        self.pe_dim = pe_dim
         self.out_dim_X = output_dims["X"]
         self.out_dim_E = output_dims["E"]
         self.out_dim_y = output_dims["y"]
@@ -294,6 +310,7 @@ class GraphTransformer(nn.Module):
                     n_head=hidden_dims["n_head"],
                     dim_ffX=hidden_dims["dim_ffX"],
                     dim_ffE=hidden_dims["dim_ffE"],
+                    pe_dim=pe_dim,
                 )
                 for i in range(n_layers)
             ]
@@ -317,7 +334,7 @@ class GraphTransformer(nn.Module):
             nn.Linear(hidden_mlp_dims["y"], output_dims["y"]),
         )
 
-    def forward(self, X, E, y, node_mask):
+    def forward(self, X, E, y, node_mask, pe=None):
         bs, n = X.shape[0], X.shape[1]
 
         diag_mask = torch.eye(n)
@@ -341,7 +358,7 @@ class GraphTransformer(nn.Module):
         X, E, y = after_in.X, after_in.E, after_in.y
 
         for layer in self.tf_layers:
-            X, E, y = layer(X, E, y, node_mask)
+            X, E, y = layer(X, E, y, node_mask, pe=pe)
 
         X = self.mlp_out_X(X)
         E = self.mlp_out_E(E)

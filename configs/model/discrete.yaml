@@ -7,10 +7,12 @@ extra_features: 'rrwp'        # 'all', 'cycles', 'eigenvalues', 'rrwp', 'rrwp_co
 rrwp_steps: 12
 
 # Positional-encoding family used by the 'rrwp' extra_features branch.
-pe_type: 'rrwp'               # 'rrwp', 'scattering', or 'both' (both = rrwp ++ scattering)
-scattering_J: 4               # number of dyadic scales; coarsest reach is 2^J
-scattering_lazy: True         # lazy walk T = 0.5*(I + P); False uses raw P (ablation)
+# Legacy: 'rrwp' | 'scattering' | 'both'.  Matched trio (wavelet-PE eval): 'consec' | 'dyadic' | 'wavelet'.
+pe_type: 'rrwp'
+scattering_J: 4               # dyadic depth: dyadic/wavelet give J+1 channels, reach 2^J
+scattering_lazy: True         # lazy walk M = 0.5*(I + P); False uses raw P (ablation)
 scattering_second_order: False  # add second-order channels M_{j,j'} = Psi_{j'} @ |Psi_j|
+consec_K: 5                   # consecutive-RRWP budget (channels); match to J+1 for equal budget
 
 # Do not set hidden_mlp_E, dim_ffE too high, computing large tensors on the edges is costly
 hidden_mlp_dims: {'X': 256, 'E': 128, 'y': 128}
@@ -20,3 +22,15 @@ hidden_dims : {'dx': 256, 'de': 64, 'dy': 64, 'n_head': 8, 'dim_ffX': 256, 'dim_
 
 # training weight for edges, y, and nodes
 lambda_train: [5, 0]              # X=1, E = lambda[0], y = lambda[1]
+node_scatter: False
+node_scatter_J: 4
+node_scatter_order: 2
+attn_bias_pe: False    # feed pairwise PE into attention logits as additive bias
+pe_channel_norm: False   # per-channel std-normalize PE before attn-bias W_b (diagnostic)
+sample_pe_teacher_forced: False   # DIAGNOSTIC: sampling uses PE from ground-truth graph
+sample_pe_source: 'partial'   # 'partial' (default) | 'xhat1' (option 2: PE on predicted clean graph)
+sample_pe_k: 5              # recompute x_hat_1 PE every k steps
+sample_pe_warmup: 0.2       # first fraction of steps use partial PE (x_hat_1 degenerate early)
+sample_pe_xhat1_decode: 'argmax'  # 'argmax' | 'topk' (decode x_hat_1 as top-K edges by marginal)
+sample_pe_xhat1_topk: 0          # K for topk decode (0=off); set to train-mean edge count
+sample_pe_xhat1_tau: 0.5          # marginal threshold for decode=threshold/scheduled

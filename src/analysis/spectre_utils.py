@@ -733,6 +733,9 @@ def is_sbm_graph(G, p_intra=0.3, p_inter=0.005, strict=True, refinement_steps=10
     """
     Check if how closely given graph matches a SBM with given probabilites by computing mean probability of Wald test statistic for each recovered parameter
     """
+    # graph-tool not installed (stub): SBM-validity unavailable; MMD panel is unaffected.
+    if not hasattr(gt, "minimize_blockmodel_dl"):
+        return False if strict else 0.0
 
     adj = nx.adjacency_matrix(G).toarray()
     idx = adj.nonzero()
